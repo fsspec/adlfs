@@ -220,7 +220,10 @@ class AzureBlobFileSystem(AsyncFileSystem):
     blocksize: int
         The block size to use for download/upload operations. Defaults to 50 MiB
     client_id: str
-        Client ID to use when authenticating using an AD Service Principal client/secret.
+        Client ID to use when authenticating using an AD Service Principal client/secret,
+        or a user-assigned managed identity when provided without ``client_secret`` and
+        ``tenant_id`` (forwarded as ``managed_identity_client_id`` to
+        ``DefaultAzureCredential`` when ``anon=False``).
     client_secret: str
         Client secret to use when authenticating using an AD Service Principal client/secret.
     tenant_id: str
@@ -383,6 +386,7 @@ class AzureBlobFileSystem(AsyncFileSystem):
             and self.account_key is None
             and self.sas_token is None
             and self.client_id is not None
+            and (self.client_secret is not None or self.tenant_id is not None)
             and self.connection_string is None
         ):
             (
@@ -400,10 +404,16 @@ class AzureBlobFileSystem(AsyncFileSystem):
             and self.account_key is None
             and self.connection_string is None
         ):
+            default_cred_kwargs = dict(kwargs)
+            if (
+                self.client_id is not None
+                and "managed_identity_client_id" not in default_cred_kwargs
+            ):
+                default_cred_kwargs["managed_identity_client_id"] = self.client_id
             (
                 self.credential,
                 self.sync_credential,
-            ) = self._get_default_azure_credential(**kwargs)
+            ) = self._get_default_azure_credential(**default_cred_kwargs)
 
         self.do_connect()
         weakref.finalize(self, sync, self.loop, close_service_client, self)
