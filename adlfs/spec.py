@@ -814,7 +814,9 @@ class AzureBlobFileSystem(AsyncFileSystem):
                     errno.ENOENT, os.strerror(errno.ENOENT), target_path
                 )
             return []
-        if not self.version_aware or finalblobs[0].get("is_current_version"):
+        if not versions and (
+            not self.version_aware or finalblobs[0].get("is_current_version")
+        ):
             self.dircache[target_path] = finalblobs
         return finalblobs
 
