@@ -314,6 +314,55 @@ async def test_ls_versioned(storage, mocker):
     )
 
 
+@pytest.mark.parametrize("warm_cache", [False, True])
+@pytest.mark.parametrize("detail", [False, True])
+@pytest.mark.parametrize("include_old_version", [False, True])
+def test_ls_versions_does_not_change_current_listing(
+    storage, mocker, warm_cache, detail, include_old_version
+):
+    from azure.storage.blob import BlobProperties
+    from azure.storage.blob.aio import ContainerClient
+
+    fs = AzureBlobFileSystem(
+        account_name=storage.account_name,
+        connection_string=CONN_STR,
+        version_aware=True,
+        skip_instance_cache=True,
+    )
+    path = "data/root/a"
+    filename = f"{path}/file.txt"
+
+    async def walk_blobs(*, include, name_starts_with):
+        current = BlobProperties(name="root/a/file.txt")
+        current.container = "data"
+        current.size = 10
+        current.version_id = LATEST_VERSION_ID
+        current.is_current_version = True
+        yield current
+        if "versions" in include and include_old_version:
+            old = BlobProperties(name="root/a/file.txt")
+            old.container = "data"
+            old.size = 5
+            old.version_id = DEFAULT_VERSION_ID
+            old.is_current_version = False
+            yield old
+
+    mocker.patch.object(ContainerClient, "walk_blobs", side_effect=walk_blobs)
+    if warm_cache:
+        assert fs.ls(path) == [filename]
+
+    expected = [f"{filename}?versionid={LATEST_VERSION_ID}"]
+    if include_old_version:
+        expected.append(f"{filename}?versionid={DEFAULT_VERSION_ID}")
+    result = fs.ls(path, versions=True, detail=detail)
+    names = [entry["name"] for entry in result] if detail else result
+    assert sorted(names) == sorted(expected)
+
+    assert fs.info(filename)["type"] == "file"
+    assert fs.ls(path) == [filename]
+    assert fs.info(filename)["size"] == 10
+
+
 @pytest.mark.parametrize("version_aware", [False, True])
 def test_info(storage, version_aware):
     fs = AzureBlobFileSystem(
