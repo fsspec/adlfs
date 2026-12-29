@@ -14,8 +14,10 @@ import numpy as np
 import pandas as pd
 import pytest
 from azure.core.credentials import AzureNamedKeyCredential, AzureSasCredential
+from azure.core.exceptions import HttpResponseError
 from azure.identity import DefaultAzureCredential
 from azure.identity.aio import DefaultAzureCredential as AIODefaultAzureCredential
+from azure.storage.blob import StorageErrorCode
 from packaging.version import parse as parse_version
 from pandas.testing import assert_frame_equal
 
@@ -2834,3 +2836,203 @@ async def test_filter_blobs_exact_file_versioned():
 
     result = await filter_blobs(blobs, "data/test/file.txt", versions=True)
     assert result == [blobs[0], blobs[1]]
+
+
+def _make_storage_http_error(error_code=None, message: str = "storage error"):
+    err = HttpResponseError(message)
+    err.error_code = error_code
+    return err
+
+
+def _make_mock_fs(
+    assume_container_exists=False,
+    container_client=None,
+    blob_client=None,
+    asynchronous=True,
+    version_aware=False,
+):
+    with (
+        mock.patch.object(AzureBlobFileSystem, "do_connect"),
+        mock.patch("adlfs.spec.weakref.finalize"),
+    ):
+        fs = AzureBlobFileSystem(
+            account_name="fakeaccount",
+            anon=True,
+            asynchronous=asynchronous,
+            skip_instance_cache=True,
+            assume_container_exists=assume_container_exists,
+            version_aware=version_aware,
+        )
+    service_client = mock.MagicMock()
+    if container_client is not None:
+        cm = mock.AsyncMock()
+        cm.__aenter__.return_value = container_client
+        cm.__aexit__.return_value = False
+        service_client.get_container_client.return_value = cm
+    if blob_client is not None:
+        bm = mock.AsyncMock()
+        bm.__aenter__.return_value = blob_client
+        bm.__aexit__.return_value = False
+        service_client.get_blob_client.return_value = bm
+    fs.service_client = service_client
+    return fs
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        "OutOfRangeInput",
+        "InvalidResourceName",
+        StorageErrorCode.OUT_OF_RANGE_INPUT,
+        StorageErrorCode.INVALID_RESOURCE_NAME,
+    ],
+)
+@pytest.mark.parametrize("assume_container_exists", [False, None])
+@pytest.mark.parametrize("path", ["x", "abfs://x"])
+async def test_exists_invalid_container_name_returns_false(
+    error_code, assume_container_exists, path
+):
+    cc = mock.AsyncMock()
+    cc.get_container_properties.side_effect = _make_storage_http_error(error_code)
+    fs = _make_mock_fs(
+        assume_container_exists=assume_container_exists, container_client=cc
+    )
+
+    with mock.patch("adlfs.spec.warnings.warn") as warn_mock:
+        assert await fs._exists(path) is False
+        assert await fs._isdir(path) is False
+        warn_mock.assert_not_called()
+    assert not fs.dircache
+
+
+def test_sync_exists_and_isdir_invalid_container_name_returns_false():
+    cc = mock.AsyncMock()
+    cc.get_container_properties.side_effect = _make_storage_http_error(
+        StorageErrorCode.OUT_OF_RANGE_INPUT
+    )
+    fs = _make_mock_fs(
+        assume_container_exists=False, container_client=cc, asynchronous=False
+    )
+
+    assert fs.exists("x") is False
+    assert fs.isdir("x") is False
+    assert not fs.dircache
+
+
+async def test_exists_invalid_container_name_respects_assume_container_exists_true():
+    cc = mock.AsyncMock()
+    fs = _make_mock_fs(assume_container_exists=True, container_client=cc)
+
+    assert await fs._exists("x") is True
+    assert await fs._isdir("x") is True
+    cc.get_container_properties.assert_not_called()
+
+
+@pytest.mark.parametrize("error_code", ["AuthorizationPermissionMismatch", None])
+async def test_exists_other_http_error_preserves_assume_container_exists_behavior(
+    error_code,
+):
+    cc = mock.AsyncMock()
+    cc.get_container_properties.side_effect = _make_storage_http_error(error_code)
+
+    fs_strict = _make_mock_fs(assume_container_exists=False, container_client=cc)
+    with pytest.raises(ValueError, match="Failed to fetch container properties"):
+        await fs_strict._exists("valid-container")
+
+    fs_default = _make_mock_fs(assume_container_exists=None, container_client=cc)
+    with pytest.warns(UserWarning, match="Failed to fetch container properties"):
+        assert await fs_default._exists("valid-container") is True
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        "OutOfRangeInput",
+        "InvalidResourceName",
+        StorageErrorCode.OUT_OF_RANGE_INPUT,
+        StorageErrorCode.INVALID_RESOURCE_NAME,
+    ],
+)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "x/file.txt",
+        "abfs://x/file.txt",
+        "x/file.txt?versionid=2024-01-01T00:00:00.0000000Z",
+    ],
+)
+async def test_exists_blob_path_invalid_container_name_returns_false(error_code, path):
+    bc = mock.AsyncMock()
+    bc.exists.side_effect = _make_storage_http_error(error_code)
+    fs = _make_mock_fs(
+        assume_container_exists=False, blob_client=bc, version_aware=True
+    )
+
+    assert await fs._exists(path) is False
+    assert await fs._isdir("x/subdir") is False
+    fs.service_client.get_container_client.assert_not_called()
+    assert not fs.dircache
+
+
+@pytest.mark.parametrize("error_code", ["AuthorizationPermissionMismatch", None])
+async def test_exists_blob_path_other_http_error_reraises(error_code):
+    bc = mock.AsyncMock()
+    bc.exists.side_effect = _make_storage_http_error(error_code)
+    fs = _make_mock_fs(assume_container_exists=False, blob_client=bc)
+
+    with pytest.raises(HttpResponseError) as exc_info:
+        await fs._exists("valid-container/file.txt")
+    assert exc_info.value.error_code == error_code
+
+
+@pytest.mark.parametrize(
+    "error_code",
+    [
+        "OutOfRangeInput",
+        "InvalidResourceName",
+        StorageErrorCode.OUT_OF_RANGE_INPUT,
+        StorageErrorCode.INVALID_RESOURCE_NAME,
+    ],
+)
+async def test_dir_exists_invalid_container_name_returns_false(error_code):
+    async def _failing_iter(*args, **kwargs):
+        raise _make_storage_http_error(error_code)
+        yield  # pragma: no cover
+
+    cc = mock.MagicMock()
+    cc.list_blobs.side_effect = _failing_iter
+    fs = _make_mock_fs(assume_container_exists=False, container_client=cc)
+
+    assert await fs._dir_exists("x", "subdir") is False
+    assert not fs.dircache
+
+
+@pytest.mark.parametrize("error_code", ["AuthorizationPermissionMismatch", None])
+async def test_dir_exists_other_http_error_reraises(error_code):
+    async def _failing_iter(*args, **kwargs):
+        raise _make_storage_http_error(error_code)
+        yield  # pragma: no cover
+
+    cc = mock.MagicMock()
+    cc.list_blobs.side_effect = _failing_iter
+    fs = _make_mock_fs(assume_container_exists=False, container_client=cc)
+
+    with pytest.raises(HttpResponseError) as exc_info:
+        await fs._dir_exists("valid-container", "subdir")
+    assert exc_info.value.error_code == error_code
+
+
+@pytest.mark.parametrize("error_code", ["InvalidResourceName", "OutOfRangeInput"])
+async def test_mkdir_invalid_container_name_preserves_existing_behavior(error_code):
+    cc = mock.AsyncMock()
+    cc.get_container_properties.side_effect = _make_storage_http_error(error_code)
+
+    fs_strict = _make_mock_fs(assume_container_exists=False, container_client=cc)
+    with pytest.raises(ValueError, match="Failed to fetch container properties"):
+        await fs_strict._mkdir("bad_container_name")
+
+    fs_default = _make_mock_fs(assume_container_exists=None, container_client=cc)
+    with pytest.warns(UserWarning, match="Failed to fetch container properties"):
+        await fs_default._mkdir("bad_container_name")
+    fs_default.service_client.create_container.assert_not_called()
+
