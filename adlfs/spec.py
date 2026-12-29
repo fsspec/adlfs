@@ -85,6 +85,16 @@ _DEFAULT_BLOCK_SIZE = 50 * 2**20
 _SOCKET_TIMEOUT_DEFAULT = object()
 
 _USER_AGENT = f"adlfs/{__version__}"
+_INVALID_CONTAINER_NAME_ERROR_CODES = frozenset(
+    {"OutOfRangeInput", "InvalidResourceName"}
+)
+
+
+def _is_invalid_container_name_error(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, HttpResponseError)
+        and getattr(exc, "error_code", None) in _INVALID_CONTAINER_NAME_ERROR_CODES
+    )
 
 
 # https://github.com/Azure/azure-sdk-for-python/issues/11419#issuecomment-628143480
@@ -1125,7 +1135,7 @@ class AzureBlobFileSystem(AsyncFileSystem):
             ):
                 yield path, dirs, files
 
-    async def _container_exists(self, container_name):
+    async def _container_exists(self, container_name, *, ignore_invalid_name=False):
         if self.assume_container_exists:
             return True
         try:
@@ -1136,6 +1146,8 @@ class AzureBlobFileSystem(AsyncFileSystem):
         except ResourceNotFoundError:
             return False
         except Exception as e:
+            if ignore_invalid_name and _is_invalid_container_name_error(e):
+                return False
             if self.assume_container_exists is None:
                 warnings.warn(
                     f"Failed to fetch container properties for {container_name}. Assume it exists already",
@@ -1459,7 +1471,9 @@ class AzureBlobFileSystem(AsyncFileSystem):
         try:
             container_name, path_, _ = self.split_path(path)
             if not path_:
-                return await self._container_exists(container_name)
+                return await self._container_exists(
+                    container_name, ignore_invalid_name=True
+                )
             else:
                 if await self._exists(path) and not await self._isfile(path):
                     return True
@@ -1485,7 +1499,9 @@ class AzureBlobFileSystem(AsyncFileSystem):
 
         if not path:
             if container_name:
-                return await self._container_exists(container_name)
+                return await self._container_exists(
+                    container_name, ignore_invalid_name=True
+                )
             else:
                 # Empty paths exist by definition
                 return True
@@ -1494,8 +1510,8 @@ class AzureBlobFileSystem(AsyncFileSystem):
             try:
                 if await bc.exists(version_id=version_id):
                     return True
-            except HttpResponseError:
-                if version_id is not None:
+            except HttpResponseError as e:
+                if version_id is not None or _is_invalid_container_name_error(e):
                     return False
                 raise
         return await self._dir_exists(container_name, path)
@@ -1514,6 +1530,10 @@ class AzureBlobFileSystem(AsyncFileSystem):
                     return False
         except ResourceNotFoundError:
             return False
+        except HttpResponseError as e:
+            if _is_invalid_container_name_error(e):
+                return False
+            raise
 
     async def _pipe_file(
         self, path, value, overwrite=True, max_concurrency=None, **kwargs
