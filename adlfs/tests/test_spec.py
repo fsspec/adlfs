@@ -3035,4 +3035,3 @@ async def test_mkdir_invalid_container_name_preserves_existing_behavior(error_co
     with pytest.warns(UserWarning, match="Failed to fetch container properties"):
         await fs_default._mkdir("bad_container_name")
     fs_default.service_client.create_container.assert_not_called()
-
